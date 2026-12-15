@@ -1,8 +1,8 @@
 """Builds tram departure files for every Brno tram stop from the IDS JMK GTFS feed.
 
-Output (docs/, served by GitHub Pages):
-  stops.json          [{id, n (name), a (lat), o (lon), l (lines)}]
-  s/<id>.json         {n, start, days, lines: [{l, dirs: [{k: "in"|"out"|"a"|"b", h (headsign), p: [variants], d: day map}]}]}
+Output (docs/):
+  stops.json, bus.json, night.json   [{id, n (name), a (lat), o (lon), l (lines)}] of the stops of trams, city buses and trolleybuses, night lines
+  s/<id>.json, b/<id>.json, n/<id>.json   one stop and one kind of line:         {n, start, days, lines: [{l, dirs: [{k: "in"|"out"|"a"|"b", h (headsign), p: [variants], d: day map}]}]}
 A variant is the minutes of the departures of one day, 2 chars each in base 64 (minute of the service day, may be >= 1440).
 d holds 1 char per day from start: the index of that day's variant, base 64.
 k: "in" still reaches the centre (stops within 700 m of náměstí Svobody), "out" does not; at stops in the centre "a" and "b" are the 2 directions by headsign.
@@ -38,10 +38,30 @@ def open_feed(src):
     z = zipfile.ZipFile(io.BytesIO(data))
     return lambda f: io.TextIOWrapper(z.open(f), encoding="utf-8-sig")
 
+# The 3 kinds of line: folder of the stop files, index file, which routes, least departures a day of a direction.
+def is_city_bus(r):
+    n = r["route_short_name"]
+    return r["route_type"] in ("3", "800") and ((n.isdigit() and int(n) < 100) or n[:1] in ("E", "x", "š"))
+MODES = [
+    ("s", "stops.json", lambda r: r["route_type"] == "0" and r["route_short_name"].isdigit(), MIN_TRIPS),   # trams
+    ("b", "bus.json", is_city_bus, 4),                                                                    # city buses and trolleybuses
+    ("n", "night.json", lambda r: r["route_short_name"].startswith("N"), 3),                              # night lines
+]
+
+def line_key(l):
+    digits = "".join(c for c in l if c.isdigit())
+    return (int(digits) if digits else 0, l)
+
 def main():
     op = open_feed(sys.argv[1] if len(sys.argv) > 1 else None)
     rd = lambda f: csv.DictReader(op(f))
-    routes = {r["route_id"]: r for r in rd("routes.txt") if r["route_type"] == "0"}
+    all_routes = list(rd("routes.txt"))
+    mode_of = {}
+    for folder, _, keep_route, _ in MODES:
+        for r in all_routes:
+            if r["route_id"] not in mode_of and keep_route(r):
+                mode_of[r["route_id"]] = folder
+    routes = {r["route_id"]: r for r in all_routes if r["route_id"] in mode_of}
     trips = {t["trip_id"]: t for t in rd("trips.txt") if t["route_id"] in routes}
     stops = {s["stop_id"]: s for s in rd("stops.txt")}
     station = lambda sid: stops[sid]["parent_station"] or sid
@@ -60,76 +80,77 @@ def main():
             return exc[svc][ds] == "1"
         c = cal.get(svc)
         return bool(c) and c["start_date"] <= ds <= c["end_date"] and c[["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"][d.weekday()]] == "1"
-
-    # Stations used by trams, with the mean place of their tram platforms.
-    places = collections.defaultdict(list)
-    for l in seqs.values():
-        for _, sid, _, _ in l:
-            places[station(sid)].append((float(stops[sid]["stop_lat"]), float(stops[sid]["stop_lon"])))
-    pos = {k: (sum(p[0] for p in v) / len(v), sum(p[1] for p in v) / len(v)) for k, v in places.items()}
-    name = lambda k: stops[k]["stop_name"]
-    central = lambda k: dist(pos[k], CENTRE) < CENTRE_RADIUS
-
-    # Each departure: station, line, direction id, label toward the centre, headsign, service, minute.
-    deps = collections.defaultdict(list)   # (station, line, label) -> [(service, minute)]
-    heads = collections.defaultdict(collections.Counter)
-    ends = collections.defaultdict(collections.Counter)   # where the trips of a direction end
-    for tid, l in seqs.items():
-        l.sort()
-        t = trips[tid]
-        line = routes[t["route_id"]]["route_short_name"]
-        for i in range(len(l) - 1):
-            _, sid, dep, pickup = l[i]
-            if pickup == "1":
-                continue
-            here = station(sid)
-            if central(here):
-                label = "d" + t["direction_id"]
-            else:   # toward the centre when the trip still reaches a stop in it
-                label = "in" if any(central(station(x[1])) for x in l[i + 1:]) else "out"
-            deps[(here, line, label)].append((t["service_id"], dep))
-            heads[(here, line, label)][t["trip_headsign"]] += 1
-            ends[(here, line, label)][station(l[-1][1])] += 1
-
     start = datetime.date.today()
     days = [start + datetime.timedelta(n) for n in range(DAYS)]
-    services = {s for v in deps.values() for s, _ in v}
-    on = [{s for s in services if active(s, d)} for d in days]
     out = "docs"
-    shutil.rmtree(os.path.join(out, "s"), ignore_errors=True)
-    os.makedirs(os.path.join(out, "s"), exist_ok=True)
-    by_station = collections.defaultdict(lambda: collections.defaultdict(list))
-    for (k, line, label), v in deps.items():
-        by_station[k][line].append(label)
-    index = []
-    for k, lines in sorted(by_station.items(), key=lambda x: name(x[0])):
-        entry = {"n": name(k), "start": start.isoformat(), "days": DAYS, "lines": []}
-        for line in sorted((l for l in lines if l.isdigit()), key=int):   # numbered lines only: no historic or special trams
-            dirs = []
-            for label in sorted(set(lines[line])):
-                v = deps[(k, line, label)]
-                variants, dmap = [], ""
-                for active_now in on:
-                    mins = sorted(set(m for s, m in v if s in active_now))
-                    enc = "".join(A[m // 64] + A[m % 64] for m in mins)
-                    if enc not in variants:
-                        variants.append(enc)
-                    dmap += A[variants.index(enc)]
-                kind = label if label in ("in", "out") else ("a" if label == "d0" else "b")
-                if max(len(x) // 2 for x in variants) < MIN_TRIPS:
+    name = lambda k: stops[k]["stop_name"]
+
+    for folder, index_file, _, min_trips in MODES:
+        mine = {tid: l for tid, l in seqs.items() if mode_of[trips[tid]["route_id"]] == folder}
+        # Stations of this kind of line, with the mean place of their platforms.
+        places = collections.defaultdict(list)
+        for l in mine.values():
+            for _, sid, _, _ in l:
+                places[station(sid)].append((float(stops[sid]["stop_lat"]), float(stops[sid]["stop_lon"])))
+        pos = {k: (sum(p[0] for p in v) / len(v), sum(p[1] for p in v) / len(v)) for k, v in places.items()}
+        central = lambda k: dist(pos[k], CENTRE) < CENTRE_RADIUS
+
+        deps = collections.defaultdict(list)   # (station, line, label) -> [(service, minute)]
+        heads = collections.defaultdict(collections.Counter)
+        ends = collections.defaultdict(collections.Counter)   # where the trips of a direction end
+        for tid, l in mine.items():
+            l.sort()
+            t = trips[tid]
+            line = routes[t["route_id"]]["route_short_name"]
+            for i in range(len(l) - 1):
+                _, sid, dep, pickup = l[i]
+                if pickup == "1":
                     continue
-                end = pos[ends[(k, line, label)].most_common(1)[0][0]]
-                dirs.append({"k": kind, "c": compass(pos[k], end), "h": heads[(k, line, label)].most_common(1)[0][0], "p": variants, "d": dmap})
-            if dirs:
-                entry["lines"].append({"l": line, "dirs": dirs})
-        if not entry["lines"]:   # only depot runs stop here
-            continue
-        sid = k.replace("/", "_")
-        json.dump(entry, open(os.path.join(out, "s", sid + ".json"), "w"), ensure_ascii=False, separators=(",", ":"))
-        index.append({"id": sid, "n": name(k), "a": round(pos[k][0], 5), "o": round(pos[k][1], 5), "l": [x["l"] for x in entry["lines"]]})
-    json.dump(index, open(os.path.join(out, "stops.json"), "w"), ensure_ascii=False, separators=(",", ":"))
+                here = station(sid)
+                if central(here):
+                    label = "d" + t["direction_id"]
+                else:   # toward the centre when the trip still reaches a stop in it
+                    label = "in" if any(central(station(x[1])) for x in l[i + 1:]) else "out"
+                deps[(here, line, label)].append((t["service_id"], dep))
+                heads[(here, line, label)][t["trip_headsign"]] += 1
+                ends[(here, line, label)][station(l[-1][1])] += 1
+
+        services = {s for v in deps.values() for s, _ in v}
+        on = [{s for s in services if active(s, d)} for d in days]
+        shutil.rmtree(os.path.join(out, folder), ignore_errors=True)
+        os.makedirs(os.path.join(out, folder), exist_ok=True)
+        by_station = collections.defaultdict(lambda: collections.defaultdict(list))
+        for (k, line, label) in deps:
+            by_station[k][line].append(label)
+        index = []
+        for k, lines in sorted(by_station.items(), key=lambda x: name(x[0])):
+            entry = {"n": name(k), "start": start.isoformat(), "days": DAYS, "lines": []}
+            for line in sorted(lines, key=line_key):
+                dirs = []
+                for label in sorted(set(lines[line])):
+                    v = deps[(k, line, label)]
+                    variants, dmap = [], ""
+                    for active_now in on:
+                        mins = sorted(set(m for s, m in v if s in active_now))
+                        enc = "".join(A[m // 64] + A[m % 64] for m in mins)
+                        if enc not in variants:
+                            variants.append(enc)
+                        dmap += A[variants.index(enc)]
+                    if max(len(x) // 2 for x in variants) < min_trips:   # runs to and from the depot
+                        continue
+                    kind = label if label in ("in", "out") else ("a" if label == "d0" else "b")
+                    end = pos[ends[(k, line, label)].most_common(1)[0][0]]
+                    dirs.append({"k": kind, "c": compass(pos[k], end), "h": heads[(k, line, label)].most_common(1)[0][0], "p": variants, "d": dmap})
+                if dirs:
+                    entry["lines"].append({"l": line, "dirs": dirs})
+            if not entry["lines"]:
+                continue
+            sid = k.replace("/", "_")
+            json.dump(entry, open(os.path.join(out, folder, sid + ".json"), "w"), ensure_ascii=False, separators=(",", ":"))
+            index.append({"id": sid, "n": name(k), "a": round(pos[k][0], 5), "o": round(pos[k][1], 5), "l": [x["l"] for x in entry["lines"]]})
+        json.dump(index, open(os.path.join(out, index_file), "w"), ensure_ascii=False, separators=(",", ":"))
+        print(folder, len(index), "stops written, from", start)
     open(os.path.join(out, ".nojekyll"), "w").close()
-    print(len(index), "stops written, from", start)
 
 if __name__ == "__main__":
     main()
