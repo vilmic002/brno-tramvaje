@@ -7,6 +7,7 @@ A variant is the minutes of the departures of one day, 2 chars each in base 64 (
 d holds 1 char per day from start: the index of that day's variant, base 64.
 k: "in" still reaches the centre (stops within 700 m of náměstí Svobody), "out" does not; at stops in the centre "a" and "b" are the 2 directions by headsign.
 c: the compass direction from the stop to the terminus (N, NE, E, SE, S, SW, W, NW).
+r: the stops of the most common trip, each [name, minutes from the departure here] (negative before it); i: the index of this stop in r.
 A line direction that has fewer than MIN_TRIPS departures on every day (runs to and from the depot) is left out.
 
 Usage: python build.py [path to gtfs.zip or folder]   (default: downloads the feed)
@@ -69,7 +70,8 @@ def main():
     for st in rd("stop_times.txt"):
         if st["trip_id"] in trips:
             h, m, _ = map(int, st["departure_time"].split(":"))
-            seqs[st["trip_id"]].append((int(st["stop_sequence"]), st["stop_id"], h * 60 + m, st["pickup_type"]))
+            ah, am, _ = map(int, st["arrival_time"].split(":"))
+            seqs[st["trip_id"]].append((int(st["stop_sequence"]), st["stop_id"], h * 60 + m, st["pickup_type"], ah * 60 + am))
     cal = {c["service_id"]: c for c in rd("calendar.txt")}
     exc = collections.defaultdict(dict)
     for c in rd("calendar_dates.txt"):
@@ -90,7 +92,7 @@ def main():
         # Stations of this kind of line, with the mean place of their platforms.
         places = collections.defaultdict(list)
         for l in mine.values():
-            for _, sid, _, _ in l:
+            for _, sid, _, _, _ in l:
                 places[station(sid)].append((float(stops[sid]["stop_lat"]), float(stops[sid]["stop_lon"])))
         pos = {k: (sum(p[0] for p in v) / len(v), sum(p[1] for p in v) / len(v)) for k, v in places.items()}
         central = lambda k: dist(pos[k], CENTRE) < CENTRE_RADIUS
@@ -98,12 +100,17 @@ def main():
         deps = collections.defaultdict(list)   # (station, line, label) -> [(service, minute)]
         heads = collections.defaultdict(collections.Counter)
         ends = collections.defaultdict(collections.Counter)   # where the trips of a direction end
+        patterns, pattern_id = [], {}   # the stops of a trip with their arrival minutes from its start
+        routes_at = collections.defaultdict(collections.Counter)   # (station, line, label) -> (pattern, index of the station in it)
         for tid, l in mine.items():
             l.sort()
             t = trips[tid]
             line = routes[t["route_id"]]["route_short_name"]
+            pat = tuple((station(x[1]), x[4] - l[0][2]) for x in l)
+            if pat not in pattern_id:
+                pattern_id[pat] = len(patterns); patterns.append(pat)
             for i in range(len(l) - 1):
-                _, sid, dep, pickup = l[i]
+                _, sid, dep, pickup, _ = l[i]
                 if pickup == "1":
                     continue
                 here = station(sid)
@@ -114,6 +121,7 @@ def main():
                 deps[(here, line, label)].append((t["service_id"], dep))
                 heads[(here, line, label)][t["trip_headsign"]] += 1
                 ends[(here, line, label)][station(l[-1][1])] += 1
+                routes_at[(here, line, label)][(pattern_id[pat], i, dep - l[0][2])] += 1
 
         services = {s for v in deps.values() for s, _ in v}
         on = [{s for s in services if active(s, d)} for d in days]
@@ -140,7 +148,11 @@ def main():
                         continue
                     kind = label if label in ("in", "out") else ("a" if label == "d0" else "b")
                     end = pos[ends[(k, line, label)].most_common(1)[0][0]]
-                    dirs.append({"k": kind, "c": compass(pos[k], end), "h": heads[(k, line, label)].most_common(1)[0][0], "p": variants, "d": dmap})
+                    # The route of the most common trip: each stop with its arrival in minutes from the departure here; "i" is this stop.
+                    (pid, at, dep0), _ = routes_at[(k, line, label)].most_common(1)[0]
+                    route = [[name(st_), arr - dep0] for st_, arr in patterns[pid]]
+                    route[at][1] = 0
+                    dirs.append({"k": kind, "c": compass(pos[k], end), "h": heads[(k, line, label)].most_common(1)[0][0], "p": variants, "d": dmap, "r": route, "i": at})
                 if dirs:
                     entry["lines"].append({"l": line, "dirs": dirs})
             if not entry["lines"]:
