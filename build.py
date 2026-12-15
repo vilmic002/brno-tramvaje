@@ -6,6 +6,8 @@ Output (docs/, served by GitHub Pages):
 A variant is the minutes of the departures of one day, 2 chars each in base 64 (minute of the service day, may be >= 1440).
 d holds 1 char per day from start: the index of that day's variant, base 64.
 k: "in" still reaches the centre (stops within 700 m of náměstí Svobody), "out" does not; at stops in the centre "a" and "b" are the 2 directions by headsign.
+c: the compass direction from the stop to the terminus (N, NE, E, SE, S, SW, W, NW).
+A line direction that has fewer than MIN_TRIPS departures on every day (runs to and from the depot) is left out.
 
 Usage: python build.py [path to gtfs.zip or folder]   (default: downloads the feed)
 """
@@ -15,12 +17,19 @@ FEED = "https://kordis-jmk.cz/gtfs/gtfs.zip"
 CENTRE = (49.19475, 16.60837)   # náměstí Svobody
 CENTRE_RADIUS = 700             # metres: stops this close count as in the centre (Hlavní nádraží, Česká, Malinovského náměstí)
 DAYS = 150                      # days ahead to publish
+MIN_TRIPS = 12                  # departures a day, at most, below which a line direction is a depot run
 A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
 def dist(a, b):
     dy = (a[0] - b[0]) * 111320
     dx = (a[1] - b[1]) * 111320 * math.cos(math.radians(a[0]))
     return math.hypot(dx, dy)
+
+def compass(a, b):
+    dy = b[0] - a[0]
+    dx = (b[1] - a[1]) * math.cos(math.radians(a[0]))
+    deg = (math.degrees(math.atan2(dx, dy)) + 360) % 360
+    return ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][int((deg + 22.5) // 45) % 8]
 
 def open_feed(src):
     if src and os.path.isdir(src):
@@ -64,6 +73,7 @@ def main():
     # Each departure: station, line, direction id, label toward the centre, headsign, service, minute.
     deps = collections.defaultdict(list)   # (station, line, label) -> [(service, minute)]
     heads = collections.defaultdict(collections.Counter)
+    ends = collections.defaultdict(collections.Counter)   # where the trips of a direction end
     for tid, l in seqs.items():
         l.sort()
         t = trips[tid]
@@ -79,6 +89,7 @@ def main():
                 label = "in" if any(central(station(x[1])) for x in l[i + 1:]) else "out"
             deps[(here, line, label)].append((t["service_id"], dep))
             heads[(here, line, label)][t["trip_headsign"]] += 1
+            ends[(here, line, label)][station(l[-1][1])] += 1
 
     start = datetime.date.today()
     days = [start + datetime.timedelta(n) for n in range(DAYS)]
@@ -105,8 +116,14 @@ def main():
                         variants.append(enc)
                     dmap += A[variants.index(enc)]
                 kind = label if label in ("in", "out") else ("a" if label == "d0" else "b")
-                dirs.append({"k": kind, "h": heads[(k, line, label)].most_common(1)[0][0], "p": variants, "d": dmap})
-            entry["lines"].append({"l": line, "dirs": dirs})
+                if max(len(x) // 2 for x in variants) < MIN_TRIPS:
+                    continue
+                end = pos[ends[(k, line, label)].most_common(1)[0][0]]
+                dirs.append({"k": kind, "c": compass(pos[k], end), "h": heads[(k, line, label)].most_common(1)[0][0], "p": variants, "d": dmap})
+            if dirs:
+                entry["lines"].append({"l": line, "dirs": dirs})
+        if not entry["lines"]:   # only depot runs stop here
+            continue
         sid = k.replace("/", "_")
         json.dump(entry, open(os.path.join(out, "s", sid + ".json"), "w"), ensure_ascii=False, separators=(",", ":"))
         index.append({"id": sid, "n": name(k), "a": round(pos[k][0], 5), "o": round(pos[k][1], 5), "l": [x["l"] for x in entry["lines"]]})
